@@ -1,0 +1,17 @@
+# IDE
+*.user
+.idea
+*.cbp
+.vs
+.zed
+
+# Cmake
+CMakeCache.txt
+CMakeFiles/
+cmake-build*/
+build/
+cmake_install.cmake
+Makefile
+
+# OS
+.DS_Store
