@@ -32,56 +32,82 @@ struct IsSmallImpl<void> {
 template <typename F>
 inline constexpr bool is_small = IsSmallImpl<std::remove_cvref_t<F>>::value;
 
-template <typename F>
-void destroy_f(std::byte* storage) {
+template <typename To, typename From>
+To launder_cast(From* ptr) noexcept {
+  return std::launder(reinterpret_cast<To>(ptr));
+}
+
+template <typename F, typename BytePtr>
+constexpr auto get_pointer(BytePtr storage) noexcept {
+  using PtrT = std::conditional_t<std::is_const_v<std::remove_pointer_t<BytePtr>>, const F*, F*>;
+
   if constexpr (is_small<F>) {
-    std::launder(reinterpret_cast<F*>(storage))->~F();
+    return launder_cast<PtrT>(storage);
   } else {
-    delete *std::launder(reinterpret_cast<F**>(storage));
+    return *launder_cast<const PtrT*>(storage);
   }
 }
 
-inline void fake_destroy_f(std::byte* /* storage*/) {}
+template <typename F, bool isSmall = is_small<F>>
+struct functions;
 
-template <typename F, typename R, typename... CallArgs>
-R call_f(std::byte* storage, CallArgs&&... args) {
-  F* f_ptr = nullptr;
-  if constexpr (is_small<F>) {
-    f_ptr = std::launder(reinterpret_cast<F*>(storage));
-  } else {
-    f_ptr = *std::launder(reinterpret_cast<F**>(storage));
+template <typename F> // small
+struct functions<F, true> {
+  static void destroy_f(std::byte* storage) {
+    launder_cast<F*>(storage)->~F();
   }
-  return (*f_ptr)(std::forward<CallArgs>(args)...);
-}
 
-template <typename R, typename... Args>
-R fake_call_f(std::byte* /* storage*/, Args&&... /* args*/) {
-  throw BadFunctionCall();
-}
-
-template <typename F>
-void copy_f(const std::byte* storage, std::byte* dest) {
-  if constexpr (is_small<F>) {
-    new (dest) F(*std::launder(reinterpret_cast<const F*>(storage)));
-  } else {
-    new (dest) F*(new F(**std::launder(reinterpret_cast<F* const*>(storage))));
+  template <typename R, typename... CallArgs>
+  static R call_f(std::byte* storage, CallArgs&&... args) {
+    F* f_ptr = get_pointer<F>(storage);
+    return (*f_ptr)(std::forward<CallArgs>(args)...);
   }
-}
 
-inline void fake_copy_f(const std::byte* /*storage*/, std::byte* /*dest*/) {}
+  static void copy_f(const std::byte* storage, std::byte* dest) {
+    new (dest) F(*launder_cast<const F*>(storage));
+  }
 
-template <typename F>
-void move_f(std::byte* storage, std::byte* dest) noexcept {
-  if constexpr (is_small<F>) {
-    new (dest) F(std::move(*std::launder(reinterpret_cast<F*>(storage))));
-  } else {
-    F* ptr = *std::launder(reinterpret_cast<F**>(storage));
+  static void move_f(std::byte* storage, std::byte* dest) noexcept {
+    new (dest) F(std::move(*launder_cast<F*>(storage)));
+  }
+};
+
+template <typename F> // big
+struct functions<F, false> {
+  static void destroy_f(std::byte* storage) {
+    delete *launder_cast<F**>(storage);
+  }
+
+  template <typename R, typename... CallArgs>
+  static R call_f(std::byte* storage, CallArgs&&... args) {
+    F* f_ptr = get_pointer<F>(storage);
+    return (*f_ptr)(std::forward<CallArgs>(args)...);
+  }
+
+  static void copy_f(const std::byte* storage, std::byte* dest) {
+    new (dest) F*(new F(**launder_cast<F* const*>(storage)));
+  }
+
+  static void move_f(std::byte* storage, std::byte* dest) noexcept {
+    F* ptr = *launder_cast<F**>(storage);
     new (dest) F*(ptr);
-    *std::launder(reinterpret_cast<F**>(storage)) = nullptr;
+    *launder_cast<F**>(storage) = nullptr;
   }
-}
+};
 
-inline void fake_move_f(std::byte* /* storage*/, std::byte* /* dest*/) noexcept {}
+struct fake_functions { // fake
+
+  static void destroy_f(std::byte* /* storage*/) {}
+
+  template <typename R, typename... Args>
+  static R call_f(std::byte* /* storage*/, Args&&... /* args*/) {
+    throw BadFunctionCall();
+  }
+
+  static void copy_f(const std::byte* /*storage*/, std::byte* /*dest*/) {}
+
+  static void move_f(std::byte* /* storage*/, std::byte* /* dest*/) noexcept {}
+};
 
 template <typename>
 struct descriptors_t;
@@ -100,12 +126,20 @@ struct descriptors_t<R(Args...)> {
 };
 
 template <typename F, typename R, typename... Args>
-inline constexpr descriptors_t<R(Args...)> instance =
-    {.destroy = &destroy_f<F>, .copy = &copy_f<F>, .call = &call_f<F, R, Args...>, .move = &move_f<F>};
+inline constexpr descriptors_t<R(Args...)> instance = {
+    .destroy = &functions<F>::destroy_f,
+    .copy = &functions<F>::copy_f,
+    .call = &functions<F>::template call_f<R, Args...>,
+    .move = &functions<F>::move_f
+};
 
 template <typename R, typename... Args>
-inline constexpr descriptors_t<R(Args...)> fake_instance =
-    {.destroy = &fake_destroy_f, .copy = &fake_copy_f, .call = &fake_call_f<R, Args...>, .move = &fake_move_f};
+inline constexpr descriptors_t<R(Args...)> fake_instance = {
+    .destroy = &fake_functions::destroy_f,
+    .copy = &fake_functions::copy_f,
+    .call = &fake_functions::call_f<R, Args...>,
+    .move = &fake_functions::move_f
+};
 
 } // namespace impl
 
@@ -135,13 +169,9 @@ struct Function<R(Args...)> {
     descriptors->copy(other.buff, buff);
   }
 
-  Function(Function& other)
-      : descriptors(other.descriptors) {
-    descriptors->copy(other.buff, buff);
-  }
-
   template <typename FF>
   Function(FF&& func)
+    requires (!std::is_same_v<Function, std::remove_cvref_t<FF>>)
       : descriptors(&impl::instance<std::remove_cvref_t<FF>, R, Args...>) {
     using F = std::remove_cvref_t<FF>;
     if constexpr (impl::is_small<F>) {
@@ -152,15 +182,9 @@ struct Function<R(Args...)> {
   }
 
   Function& operator=(const Function& other) {
-    if (this == &other) {
-      return *this;
+    if (this != &other) {
+      *this = Function(other);
     }
-    alignas(impl::SMALL_ALIGN) std::byte local_buff[impl::SMALL_SIZE];
-    other.descriptors->copy(other.buff, local_buff);
-    descriptors->destroy(buff);
-    descriptors = other.descriptors;
-    descriptors->move(local_buff, buff);
-    descriptors->destroy(local_buff);
     return *this;
   }
 
@@ -181,9 +205,6 @@ struct Function<R(Args...)> {
   }
 
   R operator()(Args... args) const {
-    if (!*this) {
-      throw BadFunctionCall();
-    }
     return descriptors->call(const_cast<std::byte*>(buff), std::forward<Args>(args)...);
   }
 
@@ -191,32 +212,14 @@ struct Function<R(Args...)> {
   T* target() noexcept
     requires std::is_invocable_v<T>
   {
-    if (descriptors != &impl::instance<T, R, Args...>) {
-      return nullptr;
-    }
-    T* f_ptr = nullptr;
-    if constexpr (impl::is_small<T>) {
-      f_ptr = std::launder(reinterpret_cast<T*>(buff));
-    } else {
-      f_ptr = *std::launder(reinterpret_cast<T**>(buff));
-    }
-    return f_ptr;
+    return get_target_impl<T>(*this);
   }
 
   template <typename T>
   const T* target() const noexcept
     requires std::is_invocable_v<T>
   {
-    if (descriptors != &impl::instance<T, R, Args...>) {
-      return nullptr;
-    }
-    const T* f_ptr = nullptr;
-    if constexpr (impl::is_small<T>) {
-      f_ptr = std::launder(reinterpret_cast<const T*>(buff));
-    } else {
-      f_ptr = std::launder(*reinterpret_cast<const T* const*>(buff));
-    }
-    return f_ptr;
+    return get_target_impl<T>(*this);
   }
 
   template <typename T>
@@ -225,6 +228,14 @@ struct Function<R(Args...)> {
   }
 
 private:
+  template <typename T, typename Self>
+  static auto get_target_impl(Self& self) noexcept -> std::conditional_t<std::is_const_v<Self>, const T*, T*> {
+    if (self.descriptors != &impl::instance<T, R, Args...>) {
+      return nullptr;
+    }
+    return impl::get_pointer<T>(self.buff);
+  }
+
   alignas(impl::SMALL_ALIGN) std::byte buff[impl::SMALL_SIZE];
   const impl::descriptors_t<R(Args...)>* descriptors;
 };
